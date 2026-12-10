@@ -672,15 +672,33 @@ class LingbotVlaPolicy(PreTrainedModel):
             images, img_masks, lang_tokens, lang_masks, state, actions, noise, time, vlm_causal, self.config.loss_type, depth_targets, precompute_grid_thw=precompute_grid_thw, future_depth_targets=future_depth_targets,
         )
 
+        valid_mask = None
         if joint_mask is not None:
             if 'repeat' in self.config.loss_type:
-                joint_mask = joint_mask.repeat(2,1)
-            mask_expanded = joint_mask.unsqueeze(1).expand(-1, losses.size(1), -1) # (B, T, D)
-            masked_losses = losses * mask_expanded
+                joint_mask = joint_mask.repeat(2, 1)
+            valid_mask = (
+                joint_mask.to(dtype=torch.bool, device=losses.device)
+                .unsqueeze(1)
+                .expand(-1, losses.size(1), -1)
+            )  # (B, T, D)
 
-            valid_counts = mask_expanded.sum(dim=(1, 2)).clamp(min=1)
+        if action_is_pad is not None:
+            in_episode_bound = ~action_is_pad.to(dtype=torch.bool, device=losses.device)
+            if 'repeat' in self.config.loss_type and in_episode_bound.size(0) * 2 == losses.size(0):
+                in_episode_bound = in_episode_bound.repeat(2, 1)
+            assert in_episode_bound.ndim == 2, f"Expected 2D action_is_pad, got {tuple(in_episode_bound.shape)}"
+            in_episode_bound = in_episode_bound.unsqueeze(-1)
+            if valid_mask is not None:
+                valid_mask = valid_mask & in_episode_bound
+            else:
+                losses = losses[:, :, :self.config.action_dim]
+                valid_mask = in_episode_bound.expand_as(losses)
+
+        if valid_mask is not None:
+            masked_losses = losses * valid_mask
+            valid_counts = valid_mask.sum(dim=(1, 2)).clamp(min=1)
             batch_mean_losses = masked_losses.sum(dim=(1, 2)) / valid_counts
-            loss_vla = masked_losses.sum() / mask_expanded.sum().clamp(min=1)
+            loss_vla = masked_losses.sum() / valid_mask.sum().clamp(min=1)
         else:
             losses = losses[:, :, :self.config.action_dim]
             batch_mean_losses = losses.mean(dim=(1, 2))

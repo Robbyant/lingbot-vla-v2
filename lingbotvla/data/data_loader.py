@@ -37,7 +37,6 @@ from .dynamic_batching import DynamicBatchSizeDataLoader
 
 if TYPE_CHECKING:
     from torch.utils.data import Dataset
-from torchdata.stateful_dataloader.sampler import StatefulDistributedSampler
 
 
 logger = logging.get_logger(__name__)
@@ -131,7 +130,7 @@ class LazyStatefulDistributedSampler(Sampler[int]):
 
 class DistributedDataloader(StatefulDataLoader):
     dataset: "Dataset"
-    sampler: "StatefulDistributedSampler"
+    sampler: Optional[Sampler[int]]
 
     def set_epoch(self, epoch: int) -> None:
         if self.sampler is not None and hasattr(self.sampler, "set_epoch"):
@@ -206,7 +205,7 @@ def build_dataloader(
 
     sampler = None
     if not isinstance(dataset, IterableDataset):
-        sampler = StatefulDistributedSampler(
+        sampler = LazyStatefulDistributedSampler(
             dataset,
             num_replicas=parallel_state.dp_size,
             rank=parallel_state.dp_rank,

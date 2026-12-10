@@ -89,6 +89,7 @@ def build_vla_dataset(
     img_size = getattr(dataset_config, 'img_size', 256)
     image_augment = bool(getattr(dataset_config, "image_augment", False))
     use_future_image = getattr(dataset_config, 'use_future_image', False)
+    video_backend = getattr(dataset_config, "video_backend", None)
 
     if data_name == 'multi':
         dataset = MultiVLADataset(
@@ -97,6 +98,7 @@ def build_vla_dataset(
             robot_config_root=robot_config_root,
             config=config,
             processor=processor,
+            video_backend=video_backend,
             image_size=(img_size, img_size),
             chunk_size=chunk_size,
             disabled_image_features=disabled_image_features,
@@ -115,6 +117,7 @@ def build_vla_dataset(
             dataset_config=dataset_config,
             config=config,
             processor=processor,
+            video_backend=video_backend,
             image_size=(img_size, img_size),
             do_nomalize=do_nomalize,
             return_item=return_item,

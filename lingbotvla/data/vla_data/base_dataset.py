@@ -158,7 +158,7 @@ class VLADataset(Dataset):
         robot_config_root,
         config=None,
         processor=None,
-        video_backend = 'torchcodec',
+        video_backend = None,
         chunk_size = 50,
         image_size = (224, 224),
         do_nomalize = True,
@@ -205,12 +205,21 @@ class VLADataset(Dataset):
         self.dataset_meta = LeRobotDatasetMetadata(**metadata_kwargs)
         merged_delta = {**self.get_delta_timestamps(), **self.get_video_delta_timestamps()}
 
+        dataset_kwargs = _filter_supported_kwargs(
+            BaseLeRobotDataset.__init__,
+            {
+                "image_transforms": Resize(image_size),
+                "delta_timestamps": merged_delta,
+                "video_backend": video_backend,
+            },
+        )
         self.dataset = LeRobotDataset(
             repo_id=repo_id,
-            image_transforms=Resize(image_size),
-            delta_timestamps=merged_delta,
-            load_image=load_image
+            load_image=load_image,
+            **dataset_kwargs,
         )
+        if video_backend is not None and "video_backend" not in dataset_kwargs:
+            self.dataset.video_backend = video_backend
 
         self.return_item = return_item
         self.transform = transform
