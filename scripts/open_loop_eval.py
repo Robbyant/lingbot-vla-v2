@@ -219,12 +219,13 @@ def evaluate_single_trajectory(
     if policy.chunk_ret:
         count = 0
         for data_id in range(start_id, end_id, action_horizon):
+            valid_steps = min(action_horizon, int(end_id) - data_id)
             traj, org_traj = prepare_eval_observation(policy, dataset[data_id])
             count += 1
 
             gt_action_across_time += [
                 np.concatenate(
-                    [to_numpy(org_traj[action_feature])[:action_horizon] for action_feature in action_features],
+                    [to_numpy(org_traj[action_feature])[:valid_steps] for action_feature in action_features],
                     axis=-1,
                 )
             ]
@@ -234,7 +235,7 @@ def evaluate_single_trajectory(
 
             preds = policy.infer(traj)
             pred_action_across_time += [
-                np.concatenate([to_numpy(preds[action_feature]) for action_feature in action_features], axis=-1)
+                np.concatenate([to_numpy(preds[action_feature])[:valid_steps] for action_feature in action_features], axis=-1)
             ]
 
             if count >= max_infer_time:
