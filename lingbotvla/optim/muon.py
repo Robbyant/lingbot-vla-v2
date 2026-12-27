@@ -3,13 +3,13 @@
 ``DistributedMuon`` keeps upstream ``torch.optim.Muon`` numerics for 2D
 weights and adds batched Newton-Schulz for 3D MoE expert stacks.
 
-For FSDP2-sharded 2D params, same-shape parameters are mega-batched:
-stacked into a single tensor, gathered with one NCCL call, orthogonalized
+FSDP2-sharded 2D parameters with the same shape, dtype, and shard axis
+are stacked into batches. Each batch is gathered once, orthogonalized
 with one batched NS pass, and scattered back locally.
 """
 
-from collections import defaultdict
 import math
+from collections import defaultdict
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import torch
@@ -259,9 +259,8 @@ def _get_dtensor_shard_info(p: DTensor) -> Tuple[Any, int, int, int]:
 class DistributedMuon(Optimizer):
     """Muon optimizer with mega-batched Newton-Schulz for FSDP2-sharded params.
 
-    Same-shape FSDP2-sharded 2D parameters are processed together: one batched
-    all-gather, one batched NS, then local scatter. This reduces NCCL calls from
-    O(num_params) to O(num_unique_shapes).
+    Batch 2D parameters with matching global shape, dtype, and shard axis.
+    Each compatible chunk uses one all-gather, one batched NS, and a local scatter.
     """
 
     def __init__(
@@ -337,7 +336,7 @@ class DistributedMuon(Optimizer):
                 "adjust_lr_fn": adjust_lr_fn,
             }
 
-            # Classify ALL params upfront. Group FSDP_GATHER_2D by global shape.
+            # Group 2D parameters by global shape, dtype, and shard axis.
             # CRITICAL: every rank must issue the same collective calls in the same
             # order, so we include ALL params (even grad=None) in the grouping and
             # skip the actual update for grad=None params inside the batch.
@@ -348,7 +347,8 @@ class DistributedMuon(Optimizer):
                 kind = _classify_param(p)
                 if kind == _KIND_FSDP_GATHER_2D:
                     global_shape = tuple(p.shape)  # DTensor .shape = global, same on all ranks
-                    key = (global_shape, str(p.dtype))
+                    # A single gather and scatter must use the same axis for every parameter.
+                    key = (global_shape, str(p.dtype), tuple(_shard_dims(p)))
                     fsdp_2d_groups[key].append(p)
                 else:
                     if p.grad is None:
@@ -388,19 +388,17 @@ class DistributedMuon(Optimizer):
                     ortho_local = batched_newton_schulz(update_local, ns_coefficients, ns_steps, eps)
                 elif kind == _KIND_MOE_GATHER_3D:
                     assert isinstance(p, DTensor)
-                    # Need full tensor for NS — gather, compute, slice back
-                    full_update = _full_grad(
-                        DTensor.from_local(update_local, device_mesh=p.device_mesh, placements=p.placements, run_check=False)
+                    # Unequal local shards cannot infer a common global shape.
+                    update = DTensor.from_local(
+                        update_local,
+                        device_mesh=p.device_mesh,
+                        placements=p.placements,
+                        run_check=False,
+                        shape=p.shape,
+                        stride=p.stride(),
                     )
-                    full_ortho = batched_newton_schulz(full_update, ns_coefficients, ns_steps, eps)
-                    # Take this rank's local shard back
-                    pg, ws, rk, sdim = _get_dtensor_shard_info(p)
-                    global_size = p.shape[sdim]
-                    chunk_floor = global_size // ws
-                    rem = global_size % ws
-                    start = rk * chunk_floor + min(rk, rem)
-                    local_size = update_local.shape[sdim]
-                    ortho_local = full_ortho.narrow(sdim, start, local_size).contiguous()
+                    full_ortho = self._compute_ortho(update, kind, ns_coefficients, ns_steps, eps)
+                    ortho_local = _wrap_full_as_dtensor_like(full_ortho, p).to_local()
                 else:
                     ortho_local = batched_newton_schulz(update_local, ns_coefficients, ns_steps, eps)
 
@@ -437,10 +435,21 @@ class DistributedMuon(Optimizer):
 
         # Process in sub-batches to bound peak memory
         for batch_start in range(0, N, _MEGABATCH_MAX_GROUP_SIZE):
-            batch_params = params[batch_start:batch_start + _MEGABATCH_MAX_GROUP_SIZE]
+            batch_params = params[batch_start : batch_start + _MEGABATCH_MAX_GROUP_SIZE]
             self._step_megabatch_chunk(
-                batch_params, momentum, nesterov, ns_coefficients, ns_steps,
-                eps, lr, weight_decay, adjusted_lr, pg, world_size, rank, shard_dim,
+                batch_params,
+                momentum,
+                nesterov,
+                ns_coefficients,
+                ns_steps,
+                eps,
+                lr,
+                weight_decay,
+                adjusted_lr,
+                pg,
+                world_size,
+                rank,
+                shard_dim,
             )
 
     def _step_megabatch_chunk(
@@ -498,14 +507,11 @@ class DistributedMuon(Optimizer):
         gather_dim = shard_dim + 1  # +1 for the batch dim we prepended
         original_local_size = stacked_local.size(gather_dim)
 
-        # FSDP2 contiguous chunking may give different ranks different local sizes
-        # (ceil vs floor when global_dim % world_size != 0). dist.all_gather
-        # requires uniform sizes. Pad to max_local_size before gathering.
+        # Shard follows torch.chunk: full chunks, at most one short chunk,
+        # then possibly empty ranks. Pad every rank to the same gather size.
         global_dim_size = params[0].shape[shard_dim]  # DTensor .shape = global
         max_local_size = (global_dim_size + world_size - 1) // world_size
-        needs_padding = (max_local_size != original_local_size)
-
-        if needs_padding:
+        if max_local_size != original_local_size:
             pad_amount = max_local_size - original_local_size
             ndim = stacked_local.ndim
             pad_spec = [0] * (2 * ndim)
@@ -517,16 +523,13 @@ class DistributedMuon(Optimizer):
         dist.all_gather(gather_list, stacked_local.contiguous(), group=pg)
         del stacked_local
 
-        # Reconstruct full global tensor, stripping per-rank padding if needed.
-        remainder = global_dim_size % world_size
-        if remainder == 0:
-            stacked_full = torch.cat(gather_list, dim=gather_dim)
-        else:
-            real_chunks = []
-            for r in range(world_size):
-                real_size = max_local_size if r < remainder else (global_dim_size // world_size)
-                real_chunks.append(gather_list[r].narrow(gather_dim, 0, real_size))
-            stacked_full = torch.cat(real_chunks, dim=gather_dim)
+        # Drop trailing padding before allocating the full batch for Newton-Schulz.
+        if global_dim_size % world_size:
+            last_rank = (global_dim_size - 1) // max_local_size
+            del gather_list[last_rank + 1 :]
+            last_size = global_dim_size - last_rank * max_local_size
+            gather_list[last_rank] = gather_list[last_rank].narrow(gather_dim, 0, last_size)
+        stacked_full = torch.cat(gather_list, dim=gather_dim)
         del gather_list
 
         # Phase 3: Batched Newton-Schulz
@@ -534,11 +537,8 @@ class DistributedMuon(Optimizer):
         del stacked_full
 
         # Phase 4: Local scatter + apply update
-        chunk_floor = global_dim_size // world_size
-        shard_start = rank * chunk_floor + min(rank, remainder)
-        local_ortho_batch = stacked_ortho.narrow(
-            gather_dim, shard_start, original_local_size
-        ).contiguous()
+        shard_start = min(rank * max_local_size, global_dim_size)
+        local_ortho_batch = stacked_ortho.narrow(gather_dim, shard_start, original_local_size).contiguous()
         del stacked_ortho
 
         for i, p in enumerate(params):
