@@ -12,6 +12,7 @@ from matplotlib import pyplot as plt
 import torch
 import yaml
 
+from deploy.image_tools import convert_to_uint8
 from lingbotvla.data.vla_data.base_dataset import LeRobotDataset
 
 try:
@@ -89,8 +90,9 @@ def to_numpy(value):
 def prepare_eval_observation(policy, traj):
     traj = dict(traj)
     for image_key in policy.vla.feature_transform.org_features['images']:
-        image = (traj[image_key]).to(torch.uint8).permute(1, 2, 0).cpu().numpy()
-        traj[image_key] = image
+        # LeRobot image columns are floats in [0, 1], while decoded videos are uint8.
+        image = traj[image_key].permute(1, 2, 0).cpu().numpy()
+        traj[image_key] = convert_to_uint8(image)
 
     # if state or action is a 0-d tensor, convert it to 1-d tensor
     for action_feature in policy.vla.feature_transform.org_features['actions']:
