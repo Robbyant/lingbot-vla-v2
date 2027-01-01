@@ -141,6 +141,14 @@ Below we use **RoboTwin 2.0** 50 tasks, trained with clean and randomized data t
 - **Step 2 - Robot Config**: See [configs/robot_configs/robotwin.yaml](configs/robot_configs/robotwin.yaml) for the RoboTwin feature mapping.
 - **Step 3 - Normalization**: Pre-computed stats are provided at `assets/norm_stats/robotwin.json`. To recompute for a custom task subset, see the [Custom Data Guide](lingbotvla/data/vla_data/README.md).
 
+#### Bimanual YAM example
+
+[![LingBot-VLA v2 on bimanual YAM, 101 recorded trials](https://img.shields.io/badge/RoboColosseum%20%C2%B7%20YAM-101%20recordings-4752A2)](https://physicalysis.com/tools/robocolosseum?arm=yam&model=lingbot "View the results on Physicalysis")
+
+RoboColosseum’s [YAM configuration](https://github.com/RoboColosseum/robocolosseum-finetune-yam/blob/ed7733fc5392801f83e30432e63182769d177e44/configs/lingbot/robot_configs/yam.yaml) uses joint deltas for the two arms and absolute positions for the grippers. In the 14-element action vector, indices `6` and `13` are the grippers (zero-based). The [training script](https://github.com/RoboColosseum/robocolosseum-finetune-yam/blob/ed7733fc5392801f83e30432e63182769d177e44/scripts/train/lingbot.sh) loads separate normalization statistics for each task.
+
+The fine-tuned 6B model completed [24 of 25 microwave trials](https://physicalysis.com/tools/robocolosseum?arm=yam&model=lingbot&task=microwave#trialView). Across all five tasks it completed 38 of 125 scheduled trials. [Table 2](https://arxiv.org/html/2611.02497v1#S4.T2) counts 24 unrun drawer trials after a safety stop as zero.
+
 ### Training
 
 We provide a post-training example of **LingBot-VLA 2.0** on RoboTwin 2.0 50 tasks with clean and randomized data:
